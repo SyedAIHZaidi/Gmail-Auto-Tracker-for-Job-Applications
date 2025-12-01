@@ -1,0 +1,308 @@
+/******************************
+ * CONFIG
+ ******************************/
+const SHEET_NAME = 'Applications';     // Sheet tab name to store data
+const STATUS_COL_INDEX = 9;            // "Status" is the 9th column in our sheet
+const MAX_THREADS = 200;               // Max number of threads to pull each run
+
+/******************************
+ * MAIN ENTRY POINT
+ ******************************/
+function scanJobApplications() {
+  const sheet = getOrCreateSheet_();
+
+  // Clear previous data but KEEP the header (row 1)
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow > 1) {
+    sheet.getRange(2, 1, lastRow - 1, lastCol).clearContent().clearFormat();
+  }
+
+  // Gmail search query to detect “work application” style emails.
+  // Tweak this query to better match your inbox if needed.
+  const query = [
+    'in:inbox',
+    '(',
+      'subject:(application OR "applied for" OR "job opportunity" OR "role" OR "position" OR "interview")',
+      'OR from:(linkedin.com OR indeed.com OR glassdoor.com OR greenhouse.io OR lever.co OR workday.com)',
+    ')'
+  ].join(' ');
+
+  // Search latest matching threads
+  const threads = GmailApp.search(query, 0, MAX_THREADS);
+  if (!threads.length) {
+    Logger.log('No application emails found.');
+    return;
+  }
+
+  const rows = [];
+  const statusColors = [];
+
+  threads.forEach(thread => {
+    const messages = thread.getMessages();
+    const latestMsg = messages[messages.length - 1]; // Most recent message in the thread
+
+    const emailDate = latestMsg.getDate();
+    const from = latestMsg.getFrom();               // Use latest sender as "From"
+    const subject = latestMsg.getSubject() || '';
+    const body = latestMsg.getPlainBody() || '';
+    const snippet = body.replace(/\s+/g, ' ').substring(0, 150);
+
+    const company = guessCompany_(subject, from);
+    const source = guessSource_(from);
+    const gmailLink = 'https://mail.google.com/mail/u/0/#inbox/' + thread.getId();
+
+    // Determine status based on ALL messages in the thread
+    const status = detectStatusForThread_(messages);
+    const statusColor = getStatusColor_(status);
+
+    rows.push([
+      new Date(),       // Logged At
+      emailDate,        // Email Date (latest message)
+      from,             // From (latest message sender)
+      subject,          // Subject (latest)
+      company,          // Company (guess)
+      source,           // Source (guess)
+      snippet,          // Short snippet (latest)
+      gmailLink,        // Direct link to thread
+      status            // Unified Status for this thread
+    ]);
+
+    statusColors.push([statusColor]);
+  });
+
+  // Append all rows in one go
+  const startRow = 2; // we always start after header
+  sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
+
+  // Colour the Status column cells we just wrote
+  const statusRange = sheet.getRange(startRow, STATUS_COL_INDEX, rows.length, 1);
+  statusRange.setBackgrounds(statusColors);
+}
+
+/******************************
+ * HELPERS: SHEET SETUP
+ ******************************/
+function getOrCreateSheet_() {
+  const ss = SpreadsheetApp.getActive();
+  let sheet = ss.getSheetByName(SHEET_NAME);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_NAME);
+    sheet.appendRow([
+      'Logged At',
+      'Email Date',
+      'From',
+      'Subject',
+      'Company (guess)',
+      'Source (guess)',
+      'Snippet',
+      'Gmail Link',
+      'Status'
+    ]);
+    return sheet;
+  }
+
+  const lastCol = sheet.getLastColumn();
+
+  if (sheet.getLastRow() === 0) {
+    // Empty sheet – add headers
+    sheet.appendRow([
+      'Logged At',
+      'Email Date',
+      'From',
+      'Subject',
+      'Company (guess)',
+      'Source (guess)',
+      'Snippet',
+      'Gmail Link',
+      'Status'
+    ]);
+  } else {
+    // Ensure Status header exists (for old sheets created by earlier versions)
+    const header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    if (header.indexOf('Status') === -1) {
+      sheet.getRange(1, lastCol + 1).setValue('Status');
+    }
+  }
+
+  return sheet;
+}
+
+/******************************
+ * HELPERS: COMPANY & SOURCE
+ ******************************/
+// Try to guess company name from subject line or sender
+function guessCompany_(subject, from) {
+  if (!subject) subject = '';
+
+  // Look for patterns like "at Two Circles -", "at Company –", etc.
+  let match = subject.match(/at ([^\-|–:]+)[\-|–:]/i);
+  if (!match) {
+    match = subject.match(/at ([^,]+)/i);
+  }
+  if (match && match[1]) {
+    return match[1].trim();
+  }
+
+  // Fallback: name part from "Name <email@company.com>"
+  const nameMatch = from.match(/"?(.*?)"?\s*</);
+  if (nameMatch && nameMatch[1]) {
+    return nameMatch[1].trim();
+  }
+
+  return '';
+}
+
+// Try to guess source/platform based on email domain
+function guessSource_(from) {
+  const lower = (from || '').toLowerCase();
+  if (lower.includes('linkedin.com')) return 'LinkedIn';
+  if (lower.includes('indeed.com')) return 'Indeed';
+  if (lower.includes('glassdoor.com')) return 'Glassdoor';
+  if (lower.includes('workday')) return 'Workday';
+  if (lower.includes('greenhouse')) return 'Greenhouse';
+  if (lower.includes('lever.co')) return 'Lever';
+  return 'Other';
+}
+
+/******************************
+ * STATUS DETECTION (THREAD-LEVEL)
+ ******************************/
+
+// Pattern lists – tweak these to match the language you usually see
+const ACCEPTED_PATTERNS = [
+  'we are pleased to offer you',
+  "we're pleased to offer you",
+  'we are delighted to offer you',
+  'offer of employment',
+  'job offer',
+  'we are excited to offer you',
+  'congratulations, we are pleased',
+  'congratulations! we are delighted'
+];
+
+const REJECTED_PATTERNS = [
+  'we regret to inform you',
+  'we regret to tell you',
+  'unfortunately, you have not',
+  'unfortunately you have not',
+  'we will not be moving forward',
+  "we won't be moving forward",
+  'you have not been selected',
+  'after careful consideration, we have decided'
+];
+
+const NEXT_ROUND_PATTERNS = [
+  'we would like to invite you to an interview',
+  'we would like to invite you to interview',
+  'we would like to schedule an interview',
+  'we would like to schedule a call',
+  'we would like to arrange a call',
+  'we would like to arrange an interview',
+  'we would like to invite you to the next round',
+  'we are pleased to invite you to interview',
+  'we are pleased to invite you for an interview',
+  'next stage of the selection process',
+  'next round of the selection process',
+  'progress your application to the next stage',
+  'shortlisted for interview',
+  'shortlisted for the position',
+  'assessment centre',
+  'assessment center'
+];
+
+// Decide final status for a whole thread (all messages)
+// Priority: Accepted > Rejected > Next Round > Waiting Response / No Response
+function detectStatusForThread_(messages) {
+  const now = new Date();
+  const lastMsg = messages[messages.length - 1];
+  const lastDate = lastMsg.getDate();
+
+  let finalStatus = null;
+
+  // Walk through messages in order and classify each
+  messages.forEach(msg => {
+    const subject = msg.getSubject() || '';
+    const body = msg.getPlainBody() || '';
+    const text = (subject + ' ' + body).toLowerCase();
+
+    const thisStatus = detectSingleMessageStage_(text);
+
+    if (!thisStatus) return;
+
+    // Priority logic:
+    if (thisStatus === 'Accepted') {
+      finalStatus = 'Accepted';
+    } else if (thisStatus === 'Rejected') {
+      if (finalStatus !== 'Accepted') {
+        finalStatus = 'Rejected';
+      }
+    } else if (thisStatus === 'Next Round') {
+      if (!finalStatus) {
+        finalStatus = 'Next Round';
+      }
+    }
+  });
+
+  // If we detected a clear outcome from the emails, use it
+  if (finalStatus) {
+    return finalStatus;
+  }
+
+  // Otherwise, decide based on time since last email (no clear decision yet)
+  const diffMs = now.getTime() - lastDate.getTime();
+  const diffDays = diffMs / (1000 * 60 * 60 * 24);
+
+  // Older than 21 days with no clear decision → effectively "No Response"
+  if (diffDays > 21) {
+    return 'No Response';
+  }
+
+  // Recent and no clear decision yet → still "Waiting Response"
+  return 'Waiting Response';
+}
+
+// Classify a single email message as Accepted / Rejected / Next Round / null
+function detectSingleMessageStage_(text) {
+  if (ACCEPTED_PATTERNS.some(p => text.includes(p)) ||
+      (text.includes('congratulations') && text.includes('offer'))) {
+    return 'Accepted';
+  }
+
+  if (REJECTED_PATTERNS.some(p => text.includes(p))) {
+    return 'Rejected';
+  }
+
+  if (NEXT_ROUND_PATTERNS.some(p => text.includes(p)) ||
+      (text.includes('congratulations') && text.includes('interview'))) {
+    return 'Next Round';
+  }
+
+  return null;
+}
+
+// Map status to cell background colour
+function getStatusColor_(status) {
+  switch (status) {
+    case 'Accepted':
+      return '#b7e1cd'; // Green
+    case 'Next Round':
+      return '#cfe2f3'; // Light blue
+    case 'Waiting Response':
+      return '#fff2cc'; // Yellow
+    case 'Rejected':
+      return '#f4c7c3'; // Red
+    case 'No Response':
+      return '#e0e0e0'; // Grey
+    default:
+      return '#ffffff'; // White fallback
+  }
+}
+
+/******************************
+ * MANUAL TEST
+ ******************************/
+function test_scanJobApplications() {
+  scanJobApplications();
+}
